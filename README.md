@@ -305,3 +305,10 @@ PolyForm Noncommercial License 1.0.0 — see [LICENSE](LICENSE).
 
 Commercial use is permitted only with a K-Prompt purchase receipt and prior written permission from the copyright holder.
 상업 이용은 k-prompt 구매 영수증이 있고 저작권자 서면 허가를 받은 경우에만 가능하다.
+
+## 영상 시간축·역변환 (video_check.py, 2026-12-18)
+
+`extract_frames`(ffmpeg 없으면 available:false), `video_time_check`(프레임 시퀀스:
+깜빡임, 팔레트 drift, 마스크 중심 궤적, 접촉 타이밍 시리즈, 관통 시리즈 — 전부 색상 프록시,
+동일인물·의미 접촉 증명 아님), `inverse_suggestions`(측정값→수정 방향·양, 루프 상한/단위/한 변인 규칙).
+테스트: `python3 test_video_check.py`.
