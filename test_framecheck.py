@@ -246,6 +246,178 @@ def main():
               str(pal["palette"]))
 
 
+        # --- 6. colour-mask motion proxies ----------------------------------
+        # Synthetic blades: red bar x10..29, blue bar x30..49 (adjacent).
+        blades = Image.new("RGB", (100, 100), (0, 0, 0))
+        blades.paste(Image.new("RGB", (20, 10), (255, 0, 0)), (10, 45))
+        blades.paste(Image.new("RGB", (20, 10), (0, 0, 255)), (30, 45))
+        blades_path = tmp / "blades.png"
+        blades.save(blades_path)
+        contact = fc.blade_contact(blades_path, "#FF0000", "#0000FF",
+                                   trace_id="beat:b3>shot:s1>frame:f12")
+        check("contact proxy: adjacent masks contact, point reported",
+              contact["passed"] and contact["verdict"] == "pass"
+              and contact["min_distance_px"] == 1.0
+              and contact["contact_point"] == [29.5, 45.0]
+              and contact["trace_id"] == "beat:b3>shot:s1>frame:f12"
+              and contact["trace_schema"] == "trace/1",
+              f"dist={contact['min_distance_px']} pt={contact['contact_point']}")
+
+        apart = Image.new("RGB", (100, 100), (0, 0, 0))
+        apart.paste(Image.new("RGB", (20, 10), (255, 0, 0)), (10, 45))
+        apart.paste(Image.new("RGB", (20, 10), (0, 0, 255)), (60, 45))
+        gap = fc.blade_contact(apart, "#FF0000", "#0000FF")
+        check("contact proxy: separated masks -> no_contact_detected",
+              not gap["passed"] and gap["verdict"] == "no_contact_detected"
+              and gap["min_distance_px"] == 31.0,
+              f"dist={gap['min_distance_px']}")
+        sep_ok = fc.blade_contact(apart, "#FF0000", "#0000FF",
+                                  expect_contact=False)
+        check("contact proxy: expect no-contact passes when separated",
+              sep_ok["passed"] and sep_ok["verdict"] == "pass")
+        sep_bad = fc.blade_contact(blades, "#FF0000", "#0000FF",
+                                   expect_contact=False)
+        check("contact proxy: unexpected contact fails",
+              not sep_bad["passed"]
+              and sep_bad["verdict"] == "unexpected_contact")
+
+        no_mask = fc.blade_contact(blades, "#00FF00", "#0000FF")
+        check("contact proxy: empty mask -> human_review, not regenerate",
+              no_mask["verdict"] == "human_review"
+              and not no_mask["passed"] and no_mask["errors"] == []
+              and "human_review_required"
+              in [w["rule"] for w in no_mask["warnings"]]
+              and all(w["severity"] == "warning"
+                      for w in no_mask["warnings"]),
+              no_mask["human_review_reason"])
+        similar = fc.blade_contact(blades, "#FF0000", "#E01010")
+        check("contact proxy: inseparable declared colours -> human_review",
+              similar["verdict"] == "human_review",
+              similar["human_review_reason"])
+        huge = Image.new("RGB", (100, 100), (0, 0, 255))
+        huge.paste(Image.new("RGB", (60, 100), (255, 0, 0)), (0, 0))
+        huge_res = fc.blade_contact(huge, "#FF0000", "#0000FF")
+        check("contact proxy: mask covering 60% -> human_review (ambiguous)",
+              huge_res["verdict"] == "human_review",
+              huge_res["human_review_reason"])
+
+        # Penetration: torso bbox 50,20,90,80; red bar reaches x=69.
+        thrust = Image.new("RGB", (120, 100), (0, 0, 0))
+        thrust.paste(Image.new("RGB", (60, 10), (255, 0, 0)), (10, 45))
+        pen = fc.penetration_proxy(thrust, "#FF0000", (50, 20, 90, 80))
+        check("penetration proxy: intrusion depth measured",
+              not pen["passed"]
+              and pen["verdict"] == "penetration_proxy_exceeded"
+              and pen["max_depth_px"] == 20 and pen["depth_ratio"] == 0.5
+              and pen["inside_pixels"] == 200,
+              f"depth={pen['max_depth_px']} ratio={pen['depth_ratio']} "
+              f"deepest={pen['deepest_point']}")
+        short = Image.new("RGB", (120, 100), (0, 0, 0))
+        short.paste(Image.new("RGB", (30, 10), (255, 0, 0)), (10, 45))
+        pen_ok = fc.penetration_proxy(short, "#FF0000", (50, 20, 90, 80))
+        check("penetration proxy: mask stops outside bbox -> pass, depth 0",
+              pen_ok["passed"] and pen_ok["max_depth_px"] == 0
+              and pen_ok["deepest_point"] is None)
+        pen_none = fc.penetration_proxy(short, "#00FF00", (50, 20, 90, 80))
+        check("penetration proxy: absent attack colour -> human_review",
+              pen_none["verdict"] == "human_review"
+              and pen_none["errors"] == [])
+
+        # Formation: 2x2 grid, green occupants.
+        grid = {"origin": [20, 20], "cols": 2, "rows": 2, "dx": 40, "dy": 40}
+        full = Image.new("RGB", (100, 100), (0, 0, 0))
+        for sx, sy in [(20, 20), (60, 20), (20, 60), (60, 60)]:
+            full.paste(Image.new("RGB", (9, 9), (0, 255, 0)), (sx - 4, sy - 4))
+        form = fc.formation_proxy(full, grid, occupant_colour="#00FF00")
+        check("formation proxy: all slots occupied, centroid deviation 0",
+              form["passed"] and form["occupied_count"] == 4
+              and form["missing_slots"] == []
+              and form["centroid_deviation_px"] == 0.0,
+              f"occupied={form['occupied_count']}")
+        missing_one = Image.new("RGB", (100, 100), (0, 0, 0))
+        for sx, sy in [(20, 20), (60, 20), (20, 60)]:
+            missing_one.paste(Image.new("RGB", (9, 9), (0, 255, 0)),
+                              (sx - 4, sy - 4))
+        form_bad = fc.formation_proxy(missing_one, grid,
+                                      occupant_colour="#00FF00")
+        check("formation proxy: one slot empty -> mismatch + centroid shift",
+              not form_bad["passed"]
+              and form_bad["verdict"] == "formation_proxy_mismatch"
+              and form_bad["occupied_count"] == 3
+              and form_bad["missing_slots"] == [3]
+              and abs(form_bad["centroid_deviation_px"] - 9.428138) < 1e-6,
+              f"deviation={form_bad['centroid_deviation_px']}")
+        form_bg = fc.formation_proxy(missing_one, [[20, 20], [60, 20],
+                                                   [20, 60]],
+                                     background_colour="#000000",
+                                     expected_count=3)
+        check("formation proxy: background-colour mode, point slots",
+              form_bg["passed"] and form_bg["occupied_count"] == 3)
+        form_none = fc.formation_proxy(missing_one, grid)
+        check("formation proxy: no colour declared -> human_review",
+              form_none["verdict"] == "human_review")
+        form_empty = fc.formation_proxy(Image.new("RGB", (100, 100),
+                                                  (0, 0, 0)),
+                                        grid, occupant_colour="#00FF00")
+        check("formation proxy: empty occupant mask -> human_review",
+              form_empty["verdict"] == "human_review"
+              and form_empty["errors"] == [])
+
+        # Combined motion_check: one unmeasurable part blocks pass/fail.
+        combined = fc.motion_check(
+            blades_path,
+            {"contact": {"colour_a": "#FF0000", "colour_b": "#0000FF"},
+             "penetration": {"attack_colour": "#00FF00",
+                             "torso_bbox": [50, 20, 90, 80]}},
+            trace_id="beat:b1>shot:s2>frame:f3")
+        check("motion_check: human_review part -> overall human_review",
+              combined["verdict"] == "human_review"
+              and not combined["passed"] and combined["errors"] == []
+              and combined["trace_id"] == "beat:b1>shot:s2>frame:f3"
+              and combined["results"]["contact"]["passed"]
+              and combined["results"]["contact"]["trace_id"]
+              == "beat:b1>shot:s2>frame:f3")
+        combined_ok = fc.motion_check(
+            blades_path,
+            {"contact": {"colour_a": "#FF0000", "colour_b": "#0000FF"},
+             "formation": {"slots": [[20, 50], [70, 50]],
+                           "occupant_colour": "#FF0000",
+                           "expected_count": 1}})
+        check("motion_check: all parts pass -> pass",
+              combined_ok["passed"] and combined_ok["verdict"] == "pass",
+              str(combined_ok["lint"]))
+
+        # CLI: contact pass exit 0, human_review exit 3, trace echoed.
+        proc = subprocess.run(
+            [sys.executable, str(here / "framecheck.py"), "contact",
+             str(blades_path), "--colour-a", "#FF0000",
+             "--colour-b", "#0000FF",
+             "--trace-id", "beat:b3>shot:s1>frame:f12"],
+            capture_output=True, text=True)
+        out = json.loads(proc.stdout)
+        check("CLI contact pass: JSON + exit 0 + trace_id",
+              proc.returncode == 0 and out["passed"] is True
+              and out["trace_id"] == "beat:b3>shot:s1>frame:f12",
+              f"exit={proc.returncode}")
+        proc = subprocess.run(
+            [sys.executable, str(here / "framecheck.py"), "contact",
+             str(blades_path), "--colour-a", "#00FF00",
+             "--colour-b", "#0000FF"],
+            capture_output=True, text=True)
+        out = json.loads(proc.stdout)
+        check("CLI contact empty mask: human_review + exit 3",
+              proc.returncode == 3 and out["verdict"] == "human_review",
+              f"exit={proc.returncode}")
+        proc = subprocess.run(
+            [sys.executable, str(here / "framecheck.py"), "motion",
+             str(blades_path), "--spec-json",
+             '{"contact": {"colour_a": "#FF0000", "colour_b": "#0000FF"}}'],
+            capture_output=True, text=True)
+        out = json.loads(proc.stdout)
+        check("CLI motion combined: exit 0",
+              proc.returncode == 0 and out["verdict"] == "pass",
+              f"exit={proc.returncode}")
+
     print()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

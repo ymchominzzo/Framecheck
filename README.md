@@ -3,9 +3,17 @@
 Post-generation pixel inspection for generated images. framecheck takes a
 finished image file and measures it against a declared spec: colour
 distribution, pixel identity inside a protected region, OCR text, resolution
-and aspect ratio, and mean-colour drift. Every check returns a plain dict
-(JSON from the CLI) with the measured values, the threshold used, and a
-verdict.
+and aspect ratio, mean-colour drift, and colour-mask motion proxies
+(contact distance, bbox intrusion, slot occupancy — for measuring generated
+action frames after the fact, where a pre-generation planner such as choreo
+can only declare intent). Every check returns a plain dict (JSON from the
+CLI) with the measured values, the threshold used, and a verdict.
+
+framecheck only detects and measures. It never regenerates anything and
+contains no automatic regeneration loop: after reading a verdict, a human
+or an agent decides whether to regenerate, edit the declaration, or accept
+the frame. A `regenerate_candidate` verdict is a measurement label, not an
+instruction.
 
 ## Role in the toolchain
 
@@ -50,6 +58,50 @@ the declaration within tolerance" — nothing more.
    **10.0 on the 0–255 scale (assumed value)**. This measures overall colour
    only; it says nothing about detail, seams, or sharpness.
 
+6. **Contact proxy** — `blade_contact(image, colour_a, colour_b)`: minimum
+   Euclidean distance between the two declared-colour masks (a pixel joins a
+   mask when every channel is within `tolerance`, default **32 per channel,
+   assumed**), the closest pair, and their midpoint as `contact_point`.
+   `contact` when distance ≤ `contact_threshold_px` (default **2.0 px,
+   assumed**); `expect_contact=False` inverts the judgement for separation
+   beats. Verdicts: `pass`, `no_contact_detected`, `unexpected_contact`.
+7. **Penetration proxy** — `penetration_proxy(image, attack_colour,
+   torso_bbox)`: how far attack-colour pixels intrude into the declared
+   torso rectangle. Depth of an inside pixel is its distance to the nearest
+   bbox edge (edge row/column = depth 1); reports `max_depth_px`,
+   `depth_ratio` (max depth / min(bbox width, height)), `deepest_point`,
+   and the inside share of the mask. Passes when max depth ≤
+   `allowed_depth_px` (default 0). Verdict: `penetration_proxy_exceeded`.
+8. **Formation proxy** — `formation_proxy(image, slots, occupant_colour=…)`
+   (or `background_colour=…` for non-background pixels): per-slot occupancy
+   of declared slots (`[[x, y], …]` or a grid
+   `{"origin", "cols", "rows", "dx", "dy"}`), where occupied means a mask
+   pixel within `slot_radius_px` (default **12.0 px, assumed**) of the slot
+   centre. Reports `occupied_count` vs `expected_count` (default: all
+   slots), `missing_slots`, and the centroid of occupied slot centres vs
+   the declared centroid (`centroid_deviation_px`, optionally judged by
+   `centroid_tolerance_px`). Verdict: `formation_proxy_mismatch`.
+   `motion_check(image, spec)` runs any combination of 6–8 from one spec
+   dict (`contact` / `penetration` / `formation` keys).
+
+   **Missing or ambiguous masks are `human_review`, never a failure.** If a
+   mask is empty (colour absent, occluded, blurred, or declared wrong —
+   indistinguishable from pixels), covers more than `max_mask_share`
+   (default 0.5) of the frame (likely background contamination), the two
+   declared contact colours cannot be separated at the given tolerance, or
+   no occupant/background colour is declared, the verdict is
+   `human_review` with `severity: "warning"` lint including rule
+   `human_review_required`, empty `errors`, and CLI exit code 3. It is
+   explicitly not a regeneration candidate: a human looks first, then a
+   human/agent decides. In `motion_check`, any `human_review` part makes
+   the whole verdict `human_review`.
+
+   **Trace linking (trace/1).** Every check accepts an optional `trace_id`
+   — a single id or a `"beat:..>shot:..>frame:.."` chain string — echoed
+   verbatim into the result (`trace_id` + `trace_schema: "trace/1"`) so a
+   beat → shot → frame → check chain stays linked across tools. framecheck
+   does not parse or validate it.
+
 All default thresholds are starting assumptions, labelled as such in every
 result dict (`*_basis` fields). Tune them per product and record the basis
 when you do.
@@ -61,7 +113,9 @@ Install: `pip install -r requirements.txt` (Pillow only).
 ### CLI
 
 Each command prints one JSON object. Exit codes: `0` pass / measured,
-`1` check failed, `2` usage, I/O, or OCR-unavailable error.
+`1` check failed, `2` usage, I/O, or OCR-unavailable error, `3` human
+review required (mask missing/ambiguous — not a failure, not a
+regeneration instruction). Every command accepts `--trace-id`.
 
 ```bash
 # Palette extraction only
@@ -86,6 +140,18 @@ python3 framecheck.py dimensions result.png --width 160 --height 90 --aspect 16:
 
 # Upscale colour drift
 python3 framecheck.py drift source.png upscaled.png
+
+# Motion proxies (colour masks; exit 3 = human_review)
+python3 framecheck.py contact frame.png --colour-a '#FF0000' --colour-b '#0000FF' \
+  --trace-id 'beat:b3>shot:s1>frame:f12'
+python3 framecheck.py contact frame.png --colour-a '#FF0000' --colour-b '#0000FF' \
+  --expect no-contact
+python3 framecheck.py penetration frame.png --attack-colour '#FF0000' \
+  --torso-bbox 50,20,90,80
+python3 framecheck.py formation frame.png \
+  --grid-json '{"origin":[20,20],"cols":2,"rows":2,"dx":40,"dy":40}' \
+  --occupant-colour '#00FF00'
+python3 framecheck.py motion frame.png --spec-file motion-spec.json
 ```
 
 ### Library
@@ -103,6 +169,18 @@ fc.compare_text("Hello World", ocr_output)
 fc.ocr_image("result.png")            # {"available": False, ...} without tesseract
 fc.check_dimensions("result.png", expected_width=160, expected_aspect="16:9")
 fc.color_drift("source.png", "upscaled.png")
+fc.blade_contact("frame.png", "#FF0000", "#0000FF",
+                 trace_id="beat:b3>shot:s1>frame:f12")
+fc.penetration_proxy("frame.png", "#FF0000", torso_bbox=(50, 20, 90, 80))
+fc.formation_proxy("frame.png",
+                   {"origin": [20, 20], "cols": 2, "rows": 2,
+                    "dx": 40, "dy": 40},
+                   occupant_colour="#00FF00")
+fc.motion_check("frame.png",
+                {"contact": {"colour_a": "#FF0000", "colour_b": "#0000FF"},
+                 "penetration": {"attack_colour": "#FF0000",
+                                 "torso_bbox": [50, 20, 90, 80]}},
+                trace_id="beat:b3>shot:s1>frame:f12")
 ```
 
 Functions accept file paths or PIL `Image` objects (except `ocr_image`,
@@ -131,11 +209,30 @@ dicts with `passed` and `verdict` fields.
 - **Thresholds are assumed defaults**, not calibrated standards. The 0.15
   palette tolerance in particular has no measured basis yet; treat verdicts
   near the boundary as "review", not truth.
+- **Motion proxies measure colours, not things.** There is no semantic
+  blade/body/person detection here. The proxies presuppose colour
+  separation: the tracked blade/body/figure must actually carry the
+  declared colour, distinct from everything else in frame. Occlusion (the
+  colour is hidden), motion blur (the colour is smeared below tolerance),
+  similar colours (background or costume joins the mask), and lighting
+  shifts all break them — usually into `human_review`, sometimes into a
+  confident wrong number.
+- **What stays human-eye work:** whether contact happened at the right
+  moment in the beat (one frame's distance says nothing about timing),
+  whether bbox intrusion reads as penetration rather than passing in
+  front of or behind the body, whether the figure occupying a slot is the
+  right person (two figures in one slot count once; a same-coloured prop
+  counts as an occupant), and whether a `human_review` frame is actually
+  fine. The proxies narrow down which frames to look at; they do not
+  replace looking.
+- **No automatic regeneration.** Detection only. A failed or
+  `human_review` verdict is input to a human/agent decision, never a
+  trigger this tool pulls itself.
 
 ## Tests
 
 `python3 test_framecheck.py` — generates its own images with PIL (no
-fixtures), 22 checks, ends with `ALL PASS`. Measured on Pillow 10.2.0,
+fixtures), 51 checks, ends with `ALL PASS`. Measured on Pillow 10.2.0,
 2026-12-18, in an environment without tesseract:
 
 | Case | Measured result |
@@ -155,6 +252,13 @@ fixtures), 22 checks, ends with `ALL PASS`. Measured on Pillow 10.2.0,
 | Drift, black vs white | distance 441.672956, `colour_drift` |
 | Drift, grey 100 → 103 (one channel, resized) | distance 3.0 ≤ 10.0, pass |
 | CLI exit codes | pass 0, palette fail 1, OCR unavailable 2 |
+| Contact proxy, adjacent red/blue bars (1 px gap) | distance 1.0, contact point [29.5, 45.0], pass, trace_id echoed |
+| Contact proxy, bars 31 px apart | `no_contact_detected`; passes with `expect_contact=False` |
+| Contact proxy, empty mask / inseparable colours / 60% mask | `human_review`, warning lint, no errors, CLI exit 3 |
+| Penetration proxy, bar reaching 20 px into 40-px-wide torso bbox | depth 20, ratio 0.5, 200 inside px, `penetration_proxy_exceeded` |
+| Penetration proxy, bar stops outside bbox / colour absent | pass depth 0 / `human_review` |
+| Formation proxy, 2×2 grid all occupied / one empty | occupied 4, deviation 0.0 / occupied 3, missing [3], deviation 9.428138 px |
+| `motion_check` with one unmeasurable part | overall `human_review`, trace_id on every sub-result |
 
 ## Common schema (verdict/1)
 
