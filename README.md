@@ -67,7 +67,7 @@ Each command prints one JSON object. Exit codes: `0` pass / measured,
 # Palette extraction only
 python3 framecheck.py palette result.png
 
-# Declared-palette check (exit 1 = regeneration candidate)
+# Declared-palette check, canonical palette form (exit 1 = regeneration candidate)
 python3 framecheck.py palette result.png \
   --declared-json '[{"hex":"#FF0000","share":0.5},{"hex":"#0000FF","share":0.5}]'
 python3 framecheck.py palette result.png --declared-file palette.json --tolerance 0.15
@@ -155,6 +155,45 @@ fixtures), 22 checks, ends with `ALL PASS`. Measured on Pillow 10.2.0,
 | Drift, black vs white | distance 441.672956, `colour_drift` |
 | Drift, grey 100 → 103 (one channel, resized) | distance 3.0 ≤ 10.0, pass |
 | CLI exit codes | pass 0, palette fail 1, OCR unavailable 2 |
+
+## Common schema (verdict/1)
+
+stillframe, canvaslint, framecheck and choreo share one verdict schema.
+Every framecheck check result merges the common fields with its measured
+fields (existing fields such as the legacy string `verdict` are kept):
+
+```json
+{"schema": "verdict/1", "tool": "framecheck", "passed": true,
+ "lint": [{"rule": "palette", "ok": true, "severity": "error",
+           "detail": "total_variation_distance 0.000000 vs tolerance 0.15"}],
+ "errors": [], "warnings": [],
+ "check": "palette", "verdict": "pass", "total_variation_distance": 0.0}
+```
+
+- `lint[]` items are `{rule, ok, severity, detail, line?}` (at least one
+  per check). `severity` uses only the SARIF 2.1.0 `level` vocabulary
+  (`error|warning|note|none`); `warn` is never emitted.
+  `errors`/`warnings` are the failed lint items split by severity.
+- Tool-specific extra fields are allowed; the object is plain JSON,
+  shaped to ride in MCP `structuredContent` under an `outputSchema`.
+- Declared palette input is the canonical form
+  `[{name?, hex: "#RRGGBB", share, colorspace?}]` (CSS Color 4 hex,
+  sRGB; legacy `rgb` dicts and `(colour, share)` pairs still accepted).
+  A name-only entry is rejected — hex is required to measure pixels.
+  `colorspace` is a declared name string, default `srgb`; `unknown` (or
+  any non-sRGB space) is preserved, never guessed, draws a
+  `palette_colorspace` warning, and is measured as sRGB without
+  conversion. `extract_palette` also returns this canonical form as
+  `palette`.
+
+Sources:
+
+- Severity vocabulary: SARIF 2.1.0 `level` (`error|warning|note|none`) — https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
+- Verdict object shape: MCP `outputSchema` (JSON Schema 2020-12) + `structuredContent` object — https://modelcontextprotocol.io/specification/2025-06-18/server/tools , https://json-schema.org/draft/2020-12/schema
+- Palette hex: CSS Color 4 hex notation (sRGB) — https://www.w3.org/TR/css-color-4/#hex-notation
+- Colour space is declared by name string, never guessed; unknown stays explicit `unknown` (ASWF Color Interop ID, ACES AMF sidecar) — https://www.openworkflowgraph.org/color
+- Pin the OCIO config version; one identical config across tools is the single source of truth — https://divfx.tashitrieu.com/wiki/color-management/
+- Developer practice: ESLint JSON (ruleId/severity/line/message) alongside a SARIF formatter; the CI gate is the exit code — https://www.rushis.com/sarif-the-universal-translator-for-code-scanners/
 
 ## License
 

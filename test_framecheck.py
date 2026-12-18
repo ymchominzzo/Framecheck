@@ -200,6 +200,52 @@ def main():
             capture_output=True, text=True)
         check("CLI dimensions pass: exit 0", proc.returncode == 0)
 
+        # --- verdict/1 + canonical palette ----------------------------------
+        canon = fc.palette_check(red_blue, [
+            {"name": "red", "hex": "#FF0000", "share": 0.5,
+             "colorspace": "srgb"},
+            {"name": "blue", "hex": "#0000FF", "share": 0.5}])
+        check("canonical palette + verdict/1 shape",
+              canon["passed"] and canon["schema"] == "verdict/1"
+              and canon["tool"] == "framecheck"
+              and len(canon["lint"]) == 1 and canon["lint"][0]["ok"]
+              and canon["errors"] == [] and canon["warnings"] == []
+              and canon["declared_colorspaces"] == ["srgb"],
+              str(canon["lint"]))
+        unknown = fc.palette_check(red_blue, [
+            {"name": "red", "hex": "#FF0000", "share": 0.5,
+             "colorspace": "unknown"},
+            {"name": "blue", "hex": "#0000FF", "share": 0.5,
+             "colorspace": "unknown"}])
+        check("colorspace unknown: explicit, warning, not guessed",
+              unknown["passed"]
+              and [w["rule"] for w in unknown["warnings"]]
+              == ["palette_colorspace"]
+              and unknown["declared_colorspaces"] == ["unknown"],
+              str(unknown["lint"]))
+        try:
+            fc.palette_check(red_blue,
+                             [{"name": "warm_gray", "share": 1.0}])
+            name_only_rejected = False
+        except ValueError as exc:
+            name_only_rejected = "hex" in str(exc)
+        check("name-only palette entry rejected (hex required)",
+              name_only_rejected)
+        for res, rule in ((ident, "label_identity"), (m, "ocr_text"),
+                          (dims, "dimensions"), (same, "color_drift"),
+                          (pal, "palette_extract")):
+            check(f"verdict/1 merged: {rule}",
+                  res["schema"] == "verdict/1"
+                  and res["tool"] == "framecheck"
+                  and res["lint"][0]["rule"] == rule
+                  and res["lint"][0]["severity"] in
+                  ("error", "warning", "note", "none"))
+        check("extract palette is canonical",
+              all(set(e) == {"hex", "share", "colorspace"}
+                  and e["colorspace"] == "srgb" for e in pal["palette"]),
+              str(pal["palette"]))
+
+
     print()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

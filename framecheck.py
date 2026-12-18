@@ -16,6 +16,19 @@ OCR itself is an external dependency (tesseract CLI). This module implements
 the string-comparison judgement; if no OCR engine is installed,
 ``ocr_image`` reports ``{"available": False, ...}`` instead of guessing.
 
+Every check result carries the common verdict/1 fields
+``{schema: "verdict/1", tool: "framecheck", passed,
+lint: [{rule, ok, severity, detail}], errors, warnings}`` merged with
+the check-specific measured fields (existing fields are kept, e.g.
+the legacy string ``verdict``). Severity follows SARIF 2.1.0
+``level`` (error|warning|note|none); "warn" is never emitted.
+Declared palettes use the canonical form
+``[{name?, hex: "#RRGGBB", share, colorspace?}]`` (CSS Color 4 hex,
+sRGB; ``colorspace`` defaults to "srgb" and is a declared name
+string — "unknown" stays explicit, is never guessed, and draws a
+warning because no conversion is performed). A name-only entry has
+no hex and is rejected: hex is required at this layer.
+
 Library + CLI. CLI prints one JSON object to stdout.
 Exit codes: 0 = pass / measured, 1 = check failed (regeneration candidate),
 2 = usage, I/O, or OCR-unavailable error.
@@ -85,6 +98,22 @@ def _to_hex(rgb) -> str:
     return "#{:02X}{:02X}{:02X}".format(*(int(round(c)) for c in rgb))
 
 
+def _with_verdict(result, rule, detail, extra_lint=()):
+    """Merge common verdict/1 fields into a check result dict."""
+    passed = bool(result.get("passed", True))
+    lint = [{"rule": rule, "ok": passed, "severity": "error",
+             "detail": detail}] + list(extra_lint)
+    result.update({
+        "schema": "verdict/1", "tool": "framecheck",
+        "lint": lint,
+        "errors": [i for i in lint
+                   if not i["ok"] and i["severity"] == "error"],
+        "warnings": [i for i in lint
+                     if not i["ok"] and i["severity"] == "warning"],
+    })
+    return result
+
+
 def parse_aspect(value) -> float:
     """Parse an aspect ratio given as float, '16:9', or '16/9'."""
     if isinstance(value, (int, float)):
@@ -148,39 +177,51 @@ def extract_palette(source, top_n: int = 8, bits: int = DEFAULT_QUANTIZE_BITS) -
             "share": round(share, 6),
             "count": counts[bucket],
         })
-    return {
+    return _with_verdict({
+        "check": "palette_extract",
         "width": img.width,
         "height": img.height,
         "total_pixels": total,
         "quantize_bits": bits,
         "bucket_count": len(dist),
         "top_colours": colours,
+        "palette": [{"hex": c["hex"], "share": c["share"],
+                     "colorspace": "srgb"} for c in colours],
         "top_share_sum": round(sum(c["share"] for c in colours), 6),
-    }
+        "passed": True,
+        "verdict": "measured_only",
+    }, "palette_extract",
+        "measured %d colour bucket(s); top %d reported"
+        % (len(dist), len(colours)))
 
 
 def _declared_distribution(declared, bits: int) -> tuple[dict, float]:
     """Map a declared palette onto quantized buckets.
 
-    ``declared`` is a list of entries, each either
-    ``{"hex": "#RRGGBB", "share": 0.5}``, ``{"rgb": [r, g, b], "share": 0.5}``,
-    or a ``(colour, share)`` pair where colour is a hex string or rgb list.
-    Shares are normalised to sum to 1; the raw sum is returned so callers can
-    see whether the declaration was already normalised.
+    ``declared`` is the canonical palette
+    ``[{name?, hex: "#RRGGBB", share, colorspace?}]`` (legacy
+    ``{"rgb": [r, g, b], "share": 0.5}`` dicts and ``(colour, share)``
+    pairs are also accepted). ``colorspace`` defaults to "srgb".
+    Shares are normalised to sum to 1; the raw sum and the set of
+    declared colour spaces are returned alongside the distribution.
     """
     if not declared:
         raise ValueError("declared palette is empty")
     dist: dict = {}
     raw_sum = 0.0
+    colorspaces = set()
     for entry in declared:
         if isinstance(entry, dict):
             share = float(entry["share"])
-            if "hex" in entry:
+            colorspaces.add(str(entry.get("colorspace", "srgb")).lower())
+            if "hex" in entry and entry["hex"]:
                 rgb = parse_hex(entry["hex"])
             elif "rgb" in entry:
                 rgb = tuple(int(c) for c in entry["rgb"])
             else:
-                raise ValueError(f"declared palette entry needs 'hex' or 'rgb': {entry!r}")
+                raise ValueError(
+                    "declared palette entry has no hex; hex=#RRGGBB is "
+                    f"required to check pixels (name-only is not enough): {entry!r}")
         else:
             colour, share = entry
             share = float(share)
@@ -194,7 +235,7 @@ def _declared_distribution(declared, bits: int) -> tuple[dict, float]:
         dist[bucket] = dist.get(bucket, 0.0) + share
     if raw_sum <= 0:
         raise ValueError("declared palette shares sum to zero")
-    return {b: s / raw_sum for b, s in dist.items()}, raw_sum
+    return {b: s / raw_sum for b, s in dist.items()}, raw_sum, colorspaces
 
 
 def palette_check(source, declared, tolerance: float = DEFAULT_PALETTE_TOLERANCE,
@@ -210,7 +251,7 @@ def palette_check(source, declared, tolerance: float = DEFAULT_PALETTE_TOLERANCE
         raise ValueError("bits must be between 1 and 8")
     img = _load_rgb(source)
     observed, counts, total = _distribution(img, bits)
-    declared_dist, raw_sum = _declared_distribution(declared, bits)
+    declared_dist, raw_sum, colorspaces = _declared_distribution(declared, bits)
 
     buckets = set(observed) | set(declared_dist)
     tvd = 0.5 * sum(abs(observed.get(b, 0.0) - declared_dist.get(b, 0.0)) for b in buckets)
@@ -229,7 +270,16 @@ def palette_check(source, declared, tolerance: float = DEFAULT_PALETTE_TOLERANCE
                              "share": round(share, 6),
                              "observed_share": round(observed.get(bucket, 0.0), 6)})
 
-    return {
+    extra_lint = []
+    non_srgb = sorted(c for c in colorspaces if c != "srgb")
+    if non_srgb:
+        extra_lint.append({
+            "rule": "palette_colorspace", "ok": False,
+            "severity": "warning",
+            "detail": "declared colorspace(s) %s are not srgb; no "
+                      "conversion performed, hex measured as sRGB "
+                      "pixels" % ", ".join(non_srgb)})
+    return _with_verdict({
         "check": "palette",
         "width": img.width,
         "height": img.height,
@@ -240,9 +290,12 @@ def palette_check(source, declared, tolerance: float = DEFAULT_PALETTE_TOLERANCE
         "total_variation_distance": round(tvd, 6),
         "tolerance": tolerance,
         "tolerance_basis": "assumed default value, not a measured standard",
+        "declared_colorspaces": sorted(colorspaces),
         "passed": passed,
         "verdict": "pass" if passed else "regenerate_candidate",
-    }
+    }, "palette",
+        "total_variation_distance %.6f vs tolerance %g"
+        % (tvd, tolerance), extra_lint)
 
 
 # --------------------------------------------------------------------------
@@ -287,7 +340,7 @@ def label_identity(source_a, source_b, bbox,
             matching += 1
     match_rate = matching / total if total else 0.0
     passed = match_rate >= threshold
-    return {
+    return _with_verdict({
         "check": "label_identity",
         "bbox": [x0, y0, x1, y1],
         "region_pixels": total,
@@ -300,7 +353,8 @@ def label_identity(source_a, source_b, bbox,
         "threshold_basis": "assumed default value, not a measured standard",
         "passed": passed,
         "verdict": "pass" if passed else "label_altered",
-    }
+    }, "label_identity",
+        "match_rate %.6f vs threshold %g" % (match_rate, threshold))
 
 
 # --------------------------------------------------------------------------
@@ -337,7 +391,7 @@ def compare_text(expected, observed) -> dict:
         similarity = round(matcher.ratio(), 6)
     else:
         similarity = 1.0
-    return {
+    return _with_verdict({
         "check": "ocr_text",
         "match": match,
         "passed": match,
@@ -348,7 +402,7 @@ def compare_text(expected, observed) -> dict:
         "similarity": similarity,
         "diff": diff,
         "verdict": "pass" if match else "text_mismatch",
-    }
+    }, "ocr_text", "normalised text %s" % ("matches" if match else "differs"))
 
 
 def ocr_image(path, lang: str | None = None) -> dict:
@@ -430,7 +484,7 @@ def check_dimensions(source, expected_width=None, expected_height=None,
     else:
         passed = True
         verdict = "measured_only"
-    return {
+    return _with_verdict({
         "check": "dimensions",
         "width": width,
         "height": height,
@@ -438,7 +492,7 @@ def check_dimensions(source, expected_width=None, expected_height=None,
         "checks": checks,
         "passed": passed,
         "verdict": verdict,
-    }
+    }, "dimensions", "%dx%d aspect %.6f" % (width, height, aspect))
 
 
 # --------------------------------------------------------------------------
@@ -469,7 +523,7 @@ def color_drift(source_a, source_b,
     diff = [round(b["rgb"][c] - a["rgb"][c], 4) for c in range(3)]
     distance = math.sqrt(sum(d * d for d in diff))
     passed = distance <= threshold
-    return {
+    return _with_verdict({
         "check": "color_drift",
         "mean_a": a,
         "mean_b": b,
@@ -480,7 +534,8 @@ def color_drift(source_a, source_b,
         "threshold_basis": "assumed default value, not a measured standard",
         "passed": passed,
         "verdict": "pass" if passed else "colour_drift",
-    }
+    }, "color_drift",
+        "mean-colour distance %.6f vs threshold %g" % (distance, threshold))
 
 
 # --------------------------------------------------------------------------
@@ -560,9 +615,8 @@ def main(argv=None) -> int:
                                        tolerance=args.tolerance, bits=args.bits,
                                        top_n=args.top)
             else:
-                result = {"check": "palette_extract",
-                          **extract_palette(args.image, top_n=args.top, bits=args.bits),
-                          "passed": True, "verdict": "measured_only"}
+                result = extract_palette(args.image, top_n=args.top,
+                                         bits=args.bits)
         elif args.command == "label":
             result = label_identity(args.image_a, args.image_b, _parse_bbox(args.bbox),
                                     threshold=args.threshold,
@@ -572,6 +626,10 @@ def main(argv=None) -> int:
         elif args.command == "ocr":
             result = ocr_image(args.image, lang=args.lang)
             if not result["available"] or result.get("text") is None:
+                result.setdefault("passed", False)
+                _with_verdict(result, "ocr",
+                              result.get("reason") or result.get("error")
+                              or "OCR unavailable")
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 2
             if args.expected is not None:
@@ -591,9 +649,13 @@ def main(argv=None) -> int:
         else:  # pragma: no cover - argparse enforces the set
             raise ValueError(f"unknown command: {args.command}")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(json.dumps({"error": str(exc), "passed": False, "verdict": "error"},
-                         ensure_ascii=False, indent=2))
+        result = _with_verdict(
+            {"error": str(exc), "passed": False, "verdict": "error"},
+            "framecheck", str(exc))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2
+    if "schema" not in result:  # ocr success path
+        _with_verdict(result, "ocr", "OCR text recognised")
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("passed", True) else 1
 
