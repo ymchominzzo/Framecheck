@@ -320,3 +320,42 @@ Commercial use is permitted only with a K-Prompt purchase receipt and prior writ
 묻지 않은 변수 목록과 human_eye_unconfirmed을 항상 동반, 수치 통과=품질 아님.
 임계값은 가정값. directingskill timeline-spec → choreo timeline_compile
 체크리스트를 입력으로 받을 수 있다.
+
+## 벡터 층 프록시 (video_check.py, 2026-12-19)
+
+스타일·배경·카메라 벡터 층 설계(3·5.9·8절)의 사후 측정 프록시. 생성 결과 프레임
+시퀀스에서 선언과 대조한다. 전부 색 마스크·색 통계 프록시이며 의미 인식도, 생성기
+준수 증명도 아니다. 임계값은 가정값.
+
+- `vector_layer_proxies(frames, fps=24, subject_colour=None, camera_colour=None,
+  background_layers=None, declared_palette=None, camera_direction=None,
+  max_lag_frames=12, tolerance=None, palette_bits=None, palette_tolerance=None,
+  drift_threshold=None, trace_id=None)`:
+  - **카메라 추종 지연 상관** `camera_follow`: 피사체 색 마스크 중심 속도(리더)와
+    카메라 운동 프록시(팔로워)의 `zero_lag_r`·`best_lag_frames`·`best_lag_r`.
+    카메라 프록시는 `camera_colour` 마스크 속도, 없으면 `-평균 배경 층 속도`
+    (시차가 −카메라 방향이므로). 지연 결합은 동시 상관이 낮고 지연 상관이 높다.
+  - **시차 방향 부호·깊이 단조** `parallax`: `background_layers=[{name?, colour,
+    depth}]`를 깊이 순(near 먼저)으로 정렬해 층별 `mean_velocity_x`를 잰다.
+    `camera_direction`(+1 우/−1 좌, 미지정이면 배경 운동 반대부호로 추정)에 대해
+    모든 층 속도 부호가 반대인지(`sign_ok`), `|v_near| >= |v_mid| >= |v_far|`인지
+    (`monotone_by_depth`), 프레임별 부호 일치 비율(`sign_ok_frame_share`).
+  - **팔레트 비중·스타일 표류 프록시** `palette`·`style_drift_proxy`: 선언
+    팔레트(`declared_palette`) 대비 프레임별 양자화 색 분포 TVD(min/mean/max,
+    `palette_share_proxy`)와 첫 프레임 대비 팔레트 TVD(`max_palette_tvd_from_first`),
+    평균 색 드리프트(`mean_colour_drift_first_last`), 최대 연속 색 점프
+    (`max_mean_colour_jump`). `drift_threshold`가 있으면 초과 시 실패.
+  - **측정 가능 vs 선언 전용 변수 분리 표기**: `measurable_variables`
+    (`palette_share`, `palette_drift_proxy`, `background_layer_velocity`,
+    `parallax_sign`, `parallax_depth_monotonicity`,
+    `camera_follow_lagged_correlation`)와 `declaration_only_variables`
+    (`style.line_width`, `style.smear_length`, `style.frame_hold`,
+    `style.saturation`, `style.anchor_radius_identity_ceiling`,
+    `style_anchor_distance`, `camera.axis_side`, `coupling_gain`,
+    `transfer_kind`, `lag_frames`, `affect_state`, `generator_compliance`).
+  - 색 마스크가 비는 프레임이 있으면 `verdict: human_review`(실패·재생성 지시 아님).
+    불일치는 `verdict: vector_layer_proxy_mismatch`. 결과는 verdict/1 +
+    `trace_id` echo.
+- 단위 테스트: `test_video_check.py`의 `VECTOR PROXIES PASS` 블록(합성 프레임:
+  카메라 추종 lag 4 추정, 부호 반대 선언 실패, 팔레트 불일치, 마스크 없음
+  human_review, 색 변화 표류 임계 초과, camera_colour 프록시).
