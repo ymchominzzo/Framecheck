@@ -125,3 +125,176 @@ camres=vc.vector_layer_proxies(cam_frames, subject_colour="#FF0000",
 assert camres["camera_follow"]["best_lag_frames"]==0 and camres["camera_follow"]["best_lag_r"]>0.99, camres["camera_follow"]
 assert camres["camera_follow"]["follower"].startswith("camera-motion proxy: centroid velocity")
 print("VECTOR PROXIES PASS")
+
+# --- entity_time proxies: time-stop freeze + accelerated speed contrast ---
+# (2026-12-19) Synthetic frames only; thresholds are assumed values.
+W, H = 80, 60
+ET_BG, ET_RED, ET_CUP, ET_ORANGE = (100,100,100), (255,0,0), (210,210,210), (255,140,0)
+
+def _et_frame(prot_x, cup_xy=(60,10), cup_col=ET_CUP, bg=ET_BG,
+              stripes=False, shift=0):
+    im = Image.new("RGB", (W, H), bg); d = ImageDraw.Draw(im)
+    if stripes:  # textured world background, content moved left by `shift`
+        for x in range(-16, W + 16, 16):
+            d.rectangle([x - shift, 0, x - shift + 7, H - 1], fill=(140,140,140))
+    d.rectangle([prot_x, 30, prot_x + 7, 50], fill=ET_RED)
+    cx, cy = cup_xy
+    d.rectangle([cx, cy, cx + 9, cy + 9], fill=cup_col)
+    return im
+
+# freeze: background/cup static, protagonist moves; release frame same pose
+_et_freeze = [_et_frame(10 + 2 * t) for t in range(6)]
+_et_release = _et_frame(20, cup_col=ET_ORANGE, bg=(130,100,70))
+fr = vc.freeze_proxy(_et_freeze + [_et_release], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6, trace_id="t-freeze")
+assert fr["verdict"] == "pass" and fr["passed"], fr.get("errors")
+assert fr["trace_id"] == "t-freeze"
+assert fr["freeze_diff"]["max_compensated_diff"] <= fr["freeze_diff"]["threshold"]
+assert fr["color_isolation"]["passed"] and fr["color_isolation"]["min_margin"] > 0
+assert fr["color_isolation"]["per_frame"][0]["protagonist_saturation"] > 0.9
+assert fr["frozen_objects"]["passed"]
+assert fr["frozen_objects"]["objects"][0]["max_intrinsic_step_px"] == 0.0
+assert fr["release_continuity"]["available"] and fr["release_continuity"]["passed"]
+assert fr["release_continuity"]["luma_ok"] and fr["release_continuity"]["centroid_ok"]
+
+# non-contact frozen object moves -> mismatch (frozen_object_static + freeze_diff)
+_moved = [_et_frame(10 + 2 * t, cup_xy=(60 - (4 if t >= 3 else 0), 10))
+          for t in range(6)]
+_rel_m = _et_frame(20, cup_xy=(56, 10), cup_col=ET_ORANGE, bg=(130,100,70))
+mv = vc.freeze_proxy(_moved + [_rel_m], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6)
+assert mv["verdict"] == "freeze_proxy_mismatch" and not mv["passed"]
+assert mv["frozen_objects"]["objects"][0]["moved"] is True
+assert not mv["frozen_objects"]["objects"][0]["ok"]
+assert "frozen_object_static" in {e["rule"] for e in mv["errors"]}
+
+# contact object may move; it is excluded from freeze_diff
+_contact = [_et_frame(10 + 2 * t, cup_xy=(60 - 2 * t, 10)) for t in range(6)]
+_rel_c = _et_frame(20, cup_xy=(50, 10), cup_col=ET_ORANGE, bg=(130,100,70))
+ct = vc.freeze_proxy(_contact + [_rel_c], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2", "contact": True}],
+    freeze_window=(0, 5), release_index=6)
+assert ct["verdict"] == "pass", ct.get("errors")
+assert ct["frozen_objects"]["objects"][0]["moved"] is True
+assert ct["frozen_objects"]["objects"][0]["move_allowed"] is True
+assert ct["freeze_diff"]["max_compensated_diff"] == 0.0
+
+# camera pan: world content (texture + cup) shifts -2px/frame; compensation restores freeze
+_pan = [_et_frame(20, cup_xy=(60 - 2 * (t + 1), 10), stripes=True,
+                  shift=2 * (t + 1)) for t in range(6)]
+_rel_p = _et_frame(20, cup_xy=(60 - 12, 10), cup_col=ET_ORANGE,
+                   bg=(125,100,80), stripes=True, shift=12)
+_pan_none = vc.freeze_proxy(_pan + [_rel_p], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6)
+assert _pan_none["freeze_diff"]["max_compensated_diff"] > _pan_none["freeze_diff"]["threshold"]
+assert _pan_none["verdict"] == "freeze_proxy_mismatch"
+_pan_decl = vc.freeze_proxy(_pan + [_rel_p], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6, camera_shift=[-2, 0])
+assert _pan_decl["verdict"] == "pass", _pan_decl.get("errors")
+assert _pan_decl["freeze_diff"]["camera_compensation"] == "declared"
+assert _pan_decl["freeze_diff"]["max_compensated_diff"] == 0.0
+_pan_est = vc.freeze_proxy(_pan + [_rel_p], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6, camera_shift="estimate")
+assert _pan_est["verdict"] == "pass", _pan_est.get("errors")
+assert all(t["camera_shift"] == [-2, 0]
+           for t in _pan_est["freeze_diff"]["per_transition"])
+assert _pan_est["freeze_diff"]["camera_compensation"] == "estimate"
+
+# missing masks -> human_review (not a mismatch / regeneration call)
+_blank = [Image.new("RGB", (W, H), (100,100,100)) for _ in range(4)]
+hr1 = vc.freeze_proxy(_blank, fps=10, protagonist_colour="#FF0000",
+                      freeze_window=(0, 2))
+assert hr1["verdict"] == "human_review" and not hr1["passed"]
+assert hr1["errors"] == []
+assert any(w["rule"] == "human_review_required" for w in hr1["warnings"])
+hr2 = vc.freeze_proxy(_et_freeze[:4], fps=10, protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#010203"}],
+    freeze_window=(0, 2))
+assert hr2["verdict"] == "human_review"
+assert "cup" in hr2["human_review_reason"]
+hr3 = vc.freeze_proxy(_et_freeze[:4], fps=10, freeze_window=(0, 2))
+assert hr3["verdict"] == "human_review"
+
+# release jump cut: protagonist jumps and the frame flashes -> continuity fails
+_rel_jump = _et_frame(60, cup_col=ET_ORANGE, bg=(255,255,255))
+jc = vc.freeze_proxy(_et_freeze + [_rel_jump], fps=10,
+    protagonist_colour="#FF0000",
+    frozen_objects=[{"name": "cup", "colour": "#D2D2D2"}],
+    freeze_window=(0, 5), release_index=6)
+assert jc["verdict"] == "freeze_proxy_mismatch"
+assert jc["release_continuity"]["luma_ok"] is False
+assert jc["release_continuity"]["centroid_ok"] is False
+assert "release_continuity" in {e["rule"] for e in jc["errors"]}
+
+# colour isolation: white protagonist on saturated green background fails
+def _low_sat_frame(px):
+    im = Image.new("RGB", (W, H), (30,200,30)); d = ImageDraw.Draw(im)
+    d.rectangle([px, 30, px + 7, 50], fill=(250,250,250)); return im
+ci = vc.freeze_proxy([_low_sat_frame(20) for _ in range(4)], fps=10,
+                     protagonist_colour="#FAFAFA", freeze_window=(0, 2))
+assert ci["color_isolation"]["passed"] is False
+assert ci["color_isolation"]["min_margin"] < 0
+assert ci["verdict"] == "freeze_proxy_mismatch"
+
+# speed contrast (accelerated segment, rate > 1.0 vs slower others)
+def _speed_frame(t, prot_dx, oth_dx):
+    im = Image.new("RGB", (W, H), (100,100,100)); d = ImageDraw.Draw(im)
+    d.rectangle([5 + prot_dx * t, 5, 14 + prot_dx * t, 20], fill=(255,0,0))
+    d.rectangle([5 + oth_dx * t, 40, 14 + oth_dx * t, 55], fill=(0,0,255))
+    return im
+_fast = [_speed_frame(t, 4, 1) for t in range(5)]
+_slow = [_speed_frame(t, 1, 4) for t in range(5)]
+sp = vc.speed_contrast_proxy(_fast, fps=10, protagonist_colour="#FF0000",
+    other_colours=["#0000FF"], min_speed_ratio=1.5, trace_id="t-speed")
+assert sp["verdict"] == "pass" and sp["passed"], sp.get("errors")
+assert sp["speed_contrast"]["aggregate_ratio"] > 1.5
+assert sp["speed_contrast"]["other_region_source"] == "declared other_colours"
+assert sp["speed_contrast"]["protagonist_motion_energy"] > \
+       sp["speed_contrast"]["other_region_motion_energy"]
+assert sp["trace_id"] == "t-speed"
+sp_bad = vc.speed_contrast_proxy(_slow, fps=10, protagonist_colour="#FF0000",
+    other_colours=["#0000FF"], min_speed_ratio=1.5)
+assert sp_bad["verdict"] == "speed_contrast_mismatch"
+assert "speed_contrast" in {e["rule"] for e in sp_bad["errors"]}
+sp_ok = vc.speed_contrast_proxy(_slow, fps=10, protagonist_colour="#FF0000",
+    other_colours=["#0000FF"], min_speed_ratio=1.5, faster="others")
+assert sp_ok["verdict"] == "pass"
+sp_auto = vc.speed_contrast_proxy(_slow, fps=10, protagonist_colour="#FF0000",
+    other_colours=["#0000FF"], min_speed_ratio=1.5, faster="auto",
+    declared_rates={"protagonist": 0.8, "others": 1.5})
+assert sp_auto["verdict"] == "pass"
+assert sp_auto["speed_contrast"]["expected_faster"] == "others"
+sp_hr = vc.speed_contrast_proxy(_blank[:3], protagonist_colour="#FF0000")
+assert sp_hr["verdict"] == "human_review"
+
+# combined entity_time_proxy: freeze + speed sub-checks
+et_ok = vc.entity_time_proxy(_fast, fps=10, speed_contrast={
+    "protagonist_colour": "#FF0000", "other_colours": ["#0000FF"],
+    "min_speed_ratio": 1.5}, trace_id="t-et")
+assert et_ok["verdict"] == "pass" and et_ok["passed"]
+assert et_ok["freeze"]["available"] is False
+assert et_ok["speed_contrast"]["passed"] is True
+assert et_ok["trace_id"] == "t-et"
+et_hr = vc.entity_time_proxy(_blank[:3], freeze={"protagonist_colour": "#FF0000"})
+assert et_hr["verdict"] == "human_review" and not et_hr["passed"]
+et_bad = vc.entity_time_proxy(_slow, speed_contrast={
+    "protagonist_colour": "#FF0000", "other_colours": ["#0000FF"],
+    "min_speed_ratio": 1.5})
+assert et_bad["verdict"] == "entity_time_proxy_mismatch"
+try:
+    vc.entity_time_proxy(_fast)
+    raise AssertionError("entity_time_proxy without config must raise")
+except ValueError:
+    pass
+print("FREEZE/SPEED PROXIES PASS")

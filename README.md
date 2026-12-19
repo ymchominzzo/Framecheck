@@ -359,3 +359,55 @@ Commercial use is permitted only with a K-Prompt purchase receipt and prior writ
 - 단위 테스트: `test_video_check.py`의 `VECTOR PROXIES PASS` 블록(합성 프레임:
   카메라 추종 lag 4 추정, 부호 반대 선언 실패, 팔레트 불일치, 마스크 없음
   human_review, 색 변화 표류 임계 초과, camera_colour 프록시).
+
+## entity_time 프록시 — 시간정지(동결) + 가속 구간 (video_check.py, 2026-12-19)
+
+choreo `timeline_compile`의 `entity_time`(개체별 `rate`·`color`·`release_on_contact`)
+대응 프록시. 전부 색 마스크·색 통계 프록시이며 의미 인식도, 생성기 준수 증명도
+아니다. 임계값은 전부 **가정값**이며 실측 보정 전에는 확정 기준이 아니다.
+색 마스크가 비거나 모호하면(=빈 마스크 또는 `max_mask_share` 초과) `verdict:
+human_review`(실패·재생성 지시 아님). 불일치는 `freeze_proxy_mismatch` /
+`speed_contrast_mismatch` / `entity_time_proxy_mismatch`.
+
+- **`freeze_proxy(frames, fps=24, protagonist_colour=None, frozen_objects=None,
+  freeze_window=None, release_index=None, camera_shift=None, max_shift_px=4,
+  freeze_diff_threshold=1.5, saturation_margin=0.0,
+  object_step_threshold_px=1.0, release_luma_threshold=12.0,
+  release_centroid_limit_px=8.0, tolerance=None, max_mask_share=None,
+  trace_id=None)`** — `rate=0.0` 동결 구간 검수:
+  - **`freeze_diff`**: 동결 구간 연속 프레임의 **비주인공 마스크 영역**(주인공 +
+    접촉 허용 물건 마스크 제외) 평균 채널 절대차. `camera_shift=None | "estimate"
+    | [dx, dy] | 전이별 (dx, dy)`로 카메라 이동/시차를 보정한다(`camera_compensation`
+    기록, (dx,dy)=전 프레임→현 프레임 화면 콘텐츠 이동량, `a(x,y)` 대비
+    `b(x+dx,y+dy)` 정렬). `estimate`는 정수 시프트 탐색(±`max_shift_px`)으로
+    마스크 제외 영역 차이를 최소화하는 값을 고른다. `max_compensated_diff`
+    > `freeze_diff_threshold`면 불일치. 동결 구간이 1프레임이면 unavailable.
+  - **`color_isolation`**: 동결 구간 프레임별 주인공 마스크 평균 채도 vs 배경(보수)
+    평균 채도(`(max-min)/max`). `margin > saturation_margin`이어야 통과(탈색 유지).
+  - **`frozen_objects`**: `[{name?, colour, contact?}]` 물건별 마스크 중심 이동.
+    보정 시프트를 뺀 `intrinsic_steps_px`가 `object_step_threshold_px`를 넘으면
+    `moved=true`. `contact` 물건은 이동 허용(주인공과 함께 움직이므로 `freeze_diff`
+    영역에서도 제외), 비접촉 동결 물건은 이동하면 `frozen_object_static` 불일치.
+  - **`release_continuity`**: `release_index`(해제 첫 프레임)와 마지막 동결 프레임의
+    휘도(`0.299R+0.587G+0.114B`) 평균 절대차(`luma_mean_abs_diff` ≤
+    `release_luma_threshold`)와 주인공 마스크 중심 점프(≤ `release_centroid_limit_px`).
+    탈색은 휘도를 유지한다는 가정 기반 프록시 — 점프 컷이면 휘도차·중심 이동이 커진다.
+- **`speed_contrast_proxy(frames, fps=24, protagonist_colour=None,
+  other_colours=None, camera_shift=None, max_shift_px=4,
+  min_speed_ratio=1.1, faster="protagonist", declared_rates=None,
+  tolerance=None, max_mask_share=None, trace_id=None)`** — `rate > 1.0` 가속 구간
+  검수. 전이별로 **주인공 마스크 영역 평균 프레임 차분(모션 에너지)** vs **일반
+  개체 영역 모션 에너지**를 잰다(`speed_contrast` 블록: `per_transition`,
+  `protagonist_motion_energy`, `other_region_motion_energy`, `aggregate_ratio`).
+  `other_colours`를 주면 그 색 마스크들을 일반 개체 영역으로 제한하고, 없으면
+  주인공 마스크 합집합의 보수를 쓴다(영역 면적 편향 있음 — `other_region_source`
+  기록). 예상 빠른 쪽(`faster`: `protagonist` | `others` | `auto`=declared_rates
+  비교)이 `min_speed_ratio` 이상 앞서면 통과. 마스크 누락 시 `human_review`.
+- **`entity_time_proxy(frames, fps=24, freeze=None, speed_contrast=None,
+  trace_id=None)`** — 위 둘을 한 프레임 시퀀스에 묶는 통합 검수.
+  `freeze`는 `freeze_proxy` 설정 dict, `speed_contrast`는 `speed_contrast_proxy`
+  설정 dict(또는 `True`로 기본값). 판정은 `human_review` > 불일치 > `pass`.
+- 단위 테스트: `test_video_check.py`의 `FREEZE/SPEED PROXIES PASS` 블록(합성
+  프레임: 동결 통과·해제 연속성, 비접촉 동결 물건 이동 불일치, 접촉 물건 이동 허용,
+  카메라 팬 선언/추정 보정, 마스크 누락 human_review, 해제 점프 컷, 채도 분리 실패,
+  가속 상대 배속 통과/반대/auto, 통합 검수).
