@@ -312,3 +312,11 @@ Commercial use is permitted only with a K-Prompt purchase receipt and prior writ
 깜빡임, 팔레트 drift, 마스크 중심 궤적, 접촉 타이밍 시리즈, 관통 시리즈 — 전부 색상 프록시,
 동일인물·의미 접촉 증명 아님), `inverse_suggestions`(측정값→수정 방향·양, 루프 상한/단위/한 변인 규칙).
 테스트: `python3 test_video_check.py`.
+
+## 시간축 검사 확장 (2026-12-19)
+
+`timeline_check`: 연속성 diff(픽셀 평균 절대차), 검은 구간, 복제 프레임,
+박자 격자(beat_grid), 이음새 시트(seam_sheet, 사람 눈용). PASS 의미 축소:
+묻지 않은 변수 목록과 human_eye_unconfirmed을 항상 동반, 수치 통과=품질 아님.
+임계값은 가정값. directingskill timeline-spec → choreo timeline_compile
+체크리스트를 입력으로 받을 수 있다.

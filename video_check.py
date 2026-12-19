@@ -89,3 +89,80 @@ def inverse_suggestions(result, declared_palette=None, observed_palette=None):
       "seed_rule":"change exactly one variable per attempt (seed counts as the variable)",
       "stop":"pass, human_review, or max_attempts/cost cap reached -> human decision"},
       "limit":"directional suggestions, assumed response; not guaranteed fix amounts"}
+
+# --- timeline inspection (2026-12-19) ---
+# Seam sheet, continuity diff, black/duplicate frames, beat grid.
+# PASS meaning is narrowed: only asked variables are judged; unasked
+# variables are listed and human-eye confirmation stays separate.
+# Thresholds are assumed starting values, not quality standards;
+# strong numeric gates invite gaming, so verdicts stay measurements.
+def continuity_diff(frames):
+    """Mean absolute per-channel pixel difference between consecutive
+    frames (0-255 scale). Position-sensitive, unlike mean-colour diff."""
+    imgs=[fc._load_rgb(f) for f in frames]
+    out=[]
+    for i in range(1,len(imgs)):
+        a,b=imgs[i-1],imgs[i]
+        if a.size!=b.size: b=b.resize(a.size)
+        pa,pb=list(a.getdata()),list(b.getdata())
+        out.append(round(sum(abs(x[c]-y[c]) for x,y in zip(pa,pb)
+                             for c in range(3))/(len(pa)*3),3))
+    return out
+
+def black_frames(frames, mean_threshold=0.5):
+    imgs=[fc._load_rgb(f) for f in frames]
+    return [i for i,im in enumerate(imgs) if sum(_mean(im))/3 <= mean_threshold]
+
+def duplicate_frames(frames, diff_threshold=1.0):
+    return [i+1 for i,d in enumerate(continuity_diff(frames)) if d <= diff_threshold]
+
+def beat_grid(bpm, fps, duration_s):
+    if bpm<=0 or fps<=0: raise ValueError("bpm/fps must be > 0")
+    beat=60.0/bpm; out=[]; t=0.0
+    while t <= duration_s+1e-9:
+        out.append({"t_s":round(t,4),"frame":round(t*fps)}); t+=beat
+    return out
+
+def seam_sheet(frames, indices=None, cols=4, thumb_w=160):
+    """Contact sheet of seam frames (PIL Image) + metadata. Human-eye aid,
+    not a judgement."""
+    from PIL import Image as _Image
+    imgs=[fc._load_rgb(f) for f in frames]
+    idx=list(indices) if indices is not None else list(range(len(imgs)))
+    thumbs=[]
+    for i in idx:
+        im=imgs[i]; h=max(1,round(im.height*thumb_w/im.width))
+        thumbs.append(im.resize((thumb_w,h)))
+    rows=(len(thumbs)+cols-1)//cols; th=max(t.height for t in thumbs) if thumbs else 0
+    sheet=_Image.new("RGB",(cols*thumb_w,rows*th),(0,0,0))
+    for n,t in enumerate(thumbs):
+        sheet.paste(t,((n%cols)*thumb_w,(n//cols)*th))
+    return {"sheet":sheet,"indices":idx,"cols":cols,
+            "note":"seam contact sheet for human eye; not a verdict"}
+
+def timeline_check(frames, fps=24, bpm=None, checklist=None,
+                   black_threshold=0.5, duplicate_threshold=1.0,
+                   trace_id=None):
+    imgs=[fc._load_rgb(f) for f in frames]
+    if len(imgs)<2: raise ValueError("need >=2 frames")
+    diffs=continuity_diff(imgs)
+    out={"check":"timeline","frame_count":len(imgs),"fps":fps,
+      "duration_s":round((len(imgs)-1)/fps,4),
+      "continuity_diff":diffs,
+      "black_frames":black_frames(imgs,black_threshold),
+      "duplicate_frames":duplicate_frames(imgs,duplicate_threshold),
+      "threshold_basis":"assumed starting values, not measured standards",
+      "pass_meaning":"only asked variables judged; numeric pass is not quality",
+      "unasked_variables":["identity","emotion","composition intent",
+                           "audio","subtitle readability"],
+      "human_eye_unconfirmed":True}
+    if bpm:
+        out["beat_grid"]=beat_grid(bpm,fps,out["duration_s"])
+    if checklist is not None:
+        out["checklist_segments"]=len(checklist)
+    passed=not out["black_frames"]
+    out["passed"]=passed
+    out["verdict"]="pass_asked_only" if passed else "timeline_mismatch"
+    return fc._with_verdict(out,"timeline",
+        f"black={out['black_frames']} dup={out['duplicate_frames']}",
+        trace_id=trace_id)
